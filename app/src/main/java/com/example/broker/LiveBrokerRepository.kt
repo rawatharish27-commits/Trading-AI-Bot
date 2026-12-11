@@ -32,7 +32,11 @@ class LiveBrokerRepository(private val appContext: Context) {
         .readTimeout(15, TimeUnit.SECONDS)
         .build()
 
-    val marketFeedClient = MarketFeedClient(client, rateLimiter)
+    @Volatile
+    private var activeAngelSession: AngelOneSession? = null
+    @Volatile
+    private var cachedIdentity: DeviceNetworkIdentity? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     private val _connectionStatus = MutableStateFlow("Paper Sandbox + Live NSE Feed")
     val connectionStatus: StateFlow<String> = _connectionStatus.asStateFlow()
@@ -52,11 +56,16 @@ class LiveBrokerRepository(private val appContext: Context) {
     private val _savedCredentials = MutableStateFlow(credentialManager.getCredentials())
     val savedCredentials: StateFlow<BrokerCredentials> = _savedCredentials.asStateFlow()
 
-    @Volatile
-    private var activeAngelSession: AngelOneSession? = null
-    @Volatile
-    private var cachedIdentity: DeviceNetworkIdentity? = null
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    val marketFeedClient: MarketFeedClient = MarketFeedClient(
+        client = client,
+        rateLimiter = rateLimiter,
+        onTokenRefreshNeeded = {
+            val session = activeAngelSession ?: return@MarketFeedClient null
+            val creds = _savedCredentials.value
+            val baseUrl = creds.customEndpoint.ifBlank { BrokerType.ANGEL_ONE.defaultEndpoint }
+            refreshAngelOneToken(baseUrl, session, resolveDeviceIdentity())
+        }
+    )
 
     init {
         marketFeedClient.startRealFeeds()
@@ -103,8 +112,9 @@ class LiveBrokerRepository(private val appContext: Context) {
             val identity = resolveDeviceIdentity()
             withContext(Dispatchers.IO) {
                 fetchAngelOneProfile(baseUrl, session, creds, identity, currentIstTime())
-                fetchAngelOneFunds(baseUrl, session, identity)
-                fetchAngelOnePositions(baseUrl, session, identity)
+                val activeAfterProfile = activeAngelSession ?: session
+                fetchAngelOneFunds(baseUrl, activeAfterProfile, identity)
+                fetchAngelOnePositions(baseUrl, activeAfterProfile, identity)
             }
         }
     }
@@ -192,7 +202,6 @@ class LiveBrokerRepository(private val appContext: Context) {
             }
 
             val data = json.optJSONObject("data") ?: JSONObject()
-            // CRITICAL: Normalize jwtToken in case Angel One prefixes "Bearer " already
             val cleanJwt = data.optString("jwtToken").removePrefix("Bearer ").trim()
             val refresh = data.optString("refreshToken").trim()
             val feed = data.optString("feedToken").trim()
@@ -221,7 +230,11 @@ class LiveBrokerRepository(private val appContext: Context) {
         }
     }
 
-    private suspend fun refreshAngelOneToken(baseUrl: String, session: AngelOneSession, identity: DeviceNetworkIdentity): AngelOneSession? {
+    private suspend fun refreshAngelOneToken(
+        baseUrl: String,
+        session: AngelOneSession,
+        identity: DeviceNetworkIdentity
+    ): AngelOneSession? {
         if (session.refreshToken.isBlank()) return null
         rateLimiter.acquireToken(ApiRateBucket.AUTH)
         val payload = JSONObject().apply { put("refreshToken", session.refreshToken) }.toString()
@@ -241,8 +254,12 @@ class LiveBrokerRepository(private val appContext: Context) {
 
         return runCatching {
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 429) {
+                    rateLimiter.reportRateLimitHit(ApiRateBucket.AUTH)
+                    return null
+                }
                 if (!resp.isSuccessful) return null
-                val json = JSONObject(resp.body?.string().orEmpty())
+                val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
                 if (!json.optBoolean("status", false)) return null
                 val data = json.optJSONObject("data") ?: return null
                 val nextJwt = data.optString("jwtToken").removePrefix("Bearer ").trim()
@@ -252,7 +269,10 @@ class LiveBrokerRepository(private val appContext: Context) {
                     refreshToken = data.optString("refreshToken", session.refreshToken),
                     feedToken = data.optString("feedToken", session.feedToken),
                     createdAtMs = System.currentTimeMillis()
-                ).also { activeAngelSession = it }
+                ).also { updated ->
+                    activeAngelSession = updated
+                    marketFeedClient.attachAngelOneSession(updated, identity)
+                }
             }
         }.getOrNull()
     }
@@ -262,7 +282,8 @@ class LiveBrokerRepository(private val appContext: Context) {
         session: AngelOneSession,
         creds: BrokerCredentials,
         identity: DeviceNetworkIdentity,
-        nowStr: String
+        nowStr: String,
+        allowRetry: Boolean = true
     ) {
         rateLimiter.acquireToken(ApiRateBucket.ORDER)
         val req = Request.Builder()
@@ -279,8 +300,15 @@ class LiveBrokerRepository(private val appContext: Context) {
 
         runCatching {
             client.newCall(req).execute().use { resp ->
-                if (resp.code == 401) {
-                    refreshAngelOneToken(baseUrl, session, identity)
+                if (resp.code == 401 && allowRetry) {
+                    val refreshed = refreshAngelOneToken(baseUrl, session, identity)
+                    if (refreshed != null) {
+                        fetchAngelOneProfile(baseUrl, refreshed, creds, identity, nowStr, allowRetry = false)
+                    }
+                    return
+                }
+                if (resp.code == 429) {
+                    rateLimiter.reportRateLimitHit(ApiRateBucket.ORDER)
                     return
                 }
                 if (!resp.isSuccessful) {
@@ -296,30 +324,7 @@ class LiveBrokerRepository(private val appContext: Context) {
                     )
                     return
                 }
-                val root = JSONObject(resp.body?.string().orEmpty())
-                val data = root.optJSONObject("data") ?: JSONObject()
-                val exchArray = data.optJSONArray("exchanges")
-                val exchanges = mutableListOf<String>()
-                if (exchArray != null) {
-                    for (i in 0 until exchArray.length()) exchanges.add(exchArray.optString(i))
-                }
-                val prodArray = data.optJSONArray("products")
-                val products = mutableListOf<String>()
-                if (prodArray != null) {
-                    for (i in 0 until prodArray.length()) products.add(prodArray.optString(i))
-                }
-
-                _profile.value = BrokerProfile(
-                    userId = data.optString("clientcode", creds.clientId),
-                    userName = data.optString("name", creds.clientId).ifBlank { creds.clientId },
-                    email = data.optString("email", data.optString("mobileno", "—")),
-                    broker = "Angel One SmartAPI",
-                    exchanges = if (exchanges.isEmpty()) listOf("NSE", "NFO", "BSE") else exchanges,
-                    products = products,
-                    isAuthenticated = true,
-                    lastSyncTime = nowStr,
-                    lastApiMessage = root.optString("message", "SUCCESS")
-                )
+                _profile.value = parseAngelOneProfile(resp.body?.string().orEmpty(), creds.clientId, nowStr)
             }
         }
     }
@@ -327,7 +332,8 @@ class LiveBrokerRepository(private val appContext: Context) {
     private suspend fun fetchAngelOneFunds(
         baseUrl: String,
         session: AngelOneSession,
-        identity: DeviceNetworkIdentity
+        identity: DeviceNetworkIdentity,
+        allowRetry: Boolean = true
     ) {
         rateLimiter.acquireToken(ApiRateBucket.ORDER)
         val req = Request.Builder()
@@ -344,21 +350,19 @@ class LiveBrokerRepository(private val appContext: Context) {
 
         runCatching {
             client.newCall(req).execute().use { resp ->
+                if (resp.code == 401 && allowRetry) {
+                    val refreshed = refreshAngelOneToken(baseUrl, session, identity)
+                    if (refreshed != null) {
+                        fetchAngelOneFunds(baseUrl, refreshed, identity, allowRetry = false)
+                    }
+                    return
+                }
+                if (resp.code == 429) {
+                    rateLimiter.reportRateLimitHit(ApiRateBucket.ORDER)
+                    return
+                }
                 if (!resp.isSuccessful) return
-                val data = JSONObject(resp.body?.string().orEmpty()).optJSONObject("data") ?: return
-                val net = data.optString("net").toDoubleOrNull() ?: 0.0
-                val avail = data.optString("availablecash").toDoubleOrNull() ?: net
-                val util = data.optString("utiliseddebits").toDoubleOrNull() ?: 0.0
-                val coll = data.optString("collateral").toDoubleOrNull() ?: 0.0
-                val m2m = data.optString("m2munrealized").toDoubleOrNull() ?: 0.0
-                _funds.value = AccountFunds(
-                    availableCash = avail,
-                    utilizedMargin = util,
-                    totalCollateral = coll,
-                    netEquity = if (net > 0) net else avail,
-                    m2mUnrealized = m2m,
-                    currency = "INR"
-                )
+                parseAngelOneFunds(resp.body?.string().orEmpty())?.let { _funds.value = it }
             }
         }
     }
@@ -366,7 +370,8 @@ class LiveBrokerRepository(private val appContext: Context) {
     private suspend fun fetchAngelOnePositions(
         baseUrl: String,
         session: AngelOneSession,
-        identity: DeviceNetworkIdentity
+        identity: DeviceNetworkIdentity,
+        allowRetry: Boolean = true
     ) {
         rateLimiter.acquireToken(ApiRateBucket.ORDER)
         val req = Request.Builder()
@@ -383,24 +388,19 @@ class LiveBrokerRepository(private val appContext: Context) {
 
         runCatching {
             client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return
-                val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("data") ?: return
-                val list = mutableListOf<BrokerPosition>()
-                for (i in 0 until arr.length()) {
-                    val p = arr.getJSONObject(i)
-                    list.add(
-                        BrokerPosition(
-                            tradingSymbol = p.optString("tradingsymbol"),
-                            exchange = p.optString("exchange", "NSE"),
-                            productType = p.optString("producttype", "INTRADAY"),
-                            netQty = p.optString("netqty", "0").toIntOrNull() ?: 0,
-                            avgPrice = p.optString("totalbuyavgprice", "0").toDoubleOrNull() ?: 0.0,
-                            ltp = p.optString("ltp", "0").toDoubleOrNull() ?: 0.0,
-                            pnl = p.optString("pnl", "0").toDoubleOrNull() ?: 0.0
-                        )
-                    )
+                if (resp.code == 401 && allowRetry) {
+                    val refreshed = refreshAngelOneToken(baseUrl, session, identity)
+                    if (refreshed != null) {
+                        fetchAngelOnePositions(baseUrl, refreshed, identity, allowRetry = false)
+                    }
+                    return
                 }
-                _positions.value = list
+                if (resp.code == 429) {
+                    rateLimiter.reportRateLimitHit(ApiRateBucket.ORDER)
+                    return
+                }
+                if (!resp.isSuccessful) return
+                _positions.value = parseAngelOnePositions(resp.body?.string().orEmpty())
             }
         }
     }
@@ -682,5 +682,73 @@ class LiveBrokerRepository(private val appContext: Context) {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(secret.toByteArray(), "HmacSHA256"))
         return mac.doFinal(data.toByteArray()).joinToString("") { "%02x".format(it) }
+    }
+
+    companion object {
+        fun parseAngelOneProfile(rawBody: String, fallbackClientId: String, nowStr: String): BrokerProfile {
+            val root = JSONObject(rawBody.ifBlank { "{}" })
+            val data = root.optJSONObject("data") ?: JSONObject()
+            val exchArray = data.optJSONArray("exchanges")
+            val exchanges = mutableListOf<String>()
+            if (exchArray != null) {
+                for (i in 0 until exchArray.length()) exchanges.add(exchArray.optString(i))
+            }
+            val prodArray = data.optJSONArray("products")
+            val products = mutableListOf<String>()
+            if (prodArray != null) {
+                for (i in 0 until prodArray.length()) products.add(prodArray.optString(i))
+            }
+            return BrokerProfile(
+                userId = data.optString("clientcode", fallbackClientId).ifBlank { fallbackClientId },
+                userName = data.optString("name", fallbackClientId).ifBlank { fallbackClientId },
+                email = data.optString("email", data.optString("mobileno", "—")),
+                broker = "Angel One SmartAPI",
+                exchanges = if (exchanges.isEmpty()) listOf("NSE", "NFO", "BSE") else exchanges,
+                products = products,
+                isAuthenticated = true,
+                lastSyncTime = nowStr,
+                lastApiMessage = root.optString("message", "SUCCESS")
+            )
+        }
+
+        fun parseAngelOneFunds(rawBody: String): AccountFunds? {
+            val data = JSONObject(rawBody.ifBlank { "{}" }).optJSONObject("data") ?: return null
+            val net = data.optString("net").toDoubleOrNull() ?: 0.0
+            val avail = data.optString("availablecash").toDoubleOrNull() ?: net
+            val limitMargin = data.optString("availablelimitmargin").toDoubleOrNull() ?: 0.0
+            val util = data.optString("utiliseddebits").toDoubleOrNull() ?: 0.0
+            val coll = data.optString("collateral").toDoubleOrNull() ?: 0.0
+            val m2m = data.optString("m2munrealized").toDoubleOrNull() ?: 0.0
+            val effectiveCash = if (avail > 0.0) avail else maxOf(net, limitMargin)
+            val effectiveEquity = if (net > 0.0) net else effectiveCash
+            return AccountFunds(
+                availableCash = effectiveCash,
+                utilizedMargin = util,
+                totalCollateral = coll,
+                netEquity = effectiveEquity,
+                m2mUnrealized = m2m,
+                currency = "INR"
+            )
+        }
+
+        fun parseAngelOnePositions(rawBody: String): List<BrokerPosition> {
+            val arr = JSONObject(rawBody.ifBlank { "{}" }).optJSONArray("data") ?: return emptyList()
+            val list = mutableListOf<BrokerPosition>()
+            for (i in 0 until arr.length()) {
+                val p = arr.getJSONObject(i)
+                list.add(
+                    BrokerPosition(
+                        tradingSymbol = p.optString("tradingsymbol"),
+                        exchange = p.optString("exchange", "NSE"),
+                        productType = p.optString("producttype", "INTRADAY"),
+                        netQty = p.optString("netqty", "0").toIntOrNull() ?: 0,
+                        avgPrice = p.optString("totalbuyavgprice", "0").toDoubleOrNull() ?: 0.0,
+                        ltp = p.optString("ltp", "0").toDoubleOrNull() ?: 0.0,
+                        pnl = p.optString("pnl", "0").toDoubleOrNull() ?: 0.0
+                    )
+                )
+            }
+            return list
+        }
     }
 }

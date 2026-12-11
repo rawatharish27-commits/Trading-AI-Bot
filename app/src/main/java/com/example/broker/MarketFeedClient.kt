@@ -37,7 +37,8 @@ private const val TAG = "NseMarketFeedClient"
 
 class MarketFeedClient(
     private val client: OkHttpClient,
-    private val rateLimiter: RateLimiter
+    private val rateLimiter: RateLimiter,
+    private val onTokenRefreshNeeded: (suspend () -> AngelOneSession?)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
@@ -232,7 +233,7 @@ class MarketFeedClient(
         return list.takeLast(80)
     }
 
-    private suspend fun fetchAngelOneQuotes(session: AngelOneSession) {
+    private suspend fun fetchAngelOneQuotes(session: AngelOneSession, allowRetry: Boolean = true) {
         rateLimiter.acquireToken(ApiRateBucket.QUOTE)
         try {
             val t0 = System.currentTimeMillis()
@@ -260,6 +261,14 @@ class MarketFeedClient(
 
             client.newCall(req).execute().use { resp ->
                 _feedLatencyMs.value = System.currentTimeMillis() - t0
+                if (resp.code == 401 && allowRetry) {
+                    val refreshed = onTokenRefreshNeeded?.invoke()
+                    if (refreshed != null) {
+                        angelSession = refreshed
+                        fetchAngelOneQuotes(refreshed, allowRetry = false)
+                        return
+                    }
+                }
                 if (resp.code == 429) {
                     rateLimiter.reportRateLimitHit(ApiRateBucket.QUOTE)
                     return
@@ -268,49 +277,12 @@ class MarketFeedClient(
                     fetchYahooNseBatch(includeCandles = false)
                     return
                 }
-                val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
-                if (!json.optBoolean("status", false)) {
+                val parsedTicks = parseAngelOneQuoteResponse(resp.body?.string().orEmpty())
+                if (parsedTicks.isEmpty()) {
                     fetchYahooNseBatch(includeCandles = false)
                     return
                 }
-                val fetched = json.optJSONObject("data")?.optJSONArray("fetched") ?: return
-                for (i in 0 until fetched.length()) {
-                    val item = fetched.getJSONObject(i)
-                    val token = item.optString("symbolToken")
-                    val inst = NseWatchlist.byToken(token) ?: continue
-                    val ltp = item.optDouble("ltp", 0.0)
-                    val close = item.optDouble("close", ltp)
-                    val vol = item.optDouble("tradeVolume", 0.0)
-                    val depth = item.optJSONObject("depth")
-                    val rawBid = depth?.optJSONArray("buy")?.optJSONObject(0)?.optDouble("price", 0.0) ?: 0.0
-                    val rawAsk = depth?.optJSONArray("sell")?.optJSONObject(0)?.optDouble("price", 0.0) ?: 0.0
-                    val hasRealDepth = rawBid > 0.0 && rawAsk > 0.0 && rawAsk >= rawBid
-                    val bid = if (hasRealDepth) rawBid else ltp
-                    val ask = if (hasRealDepth) rawAsk else ltp
-                    val spreadBps = if (hasRealDepth && ltp > 0.0) ((ask - bid) / ltp) * 10_000.0 else 0.0
-                    val chg = if (close > 0) ((ltp - close) / close) * 100.0 else 0.0
-
-                    if (ltp > 0.0) {
-                        emitTickSafely(
-                            LiveTick(
-                                symbol = inst.tradingSymbol,
-                                displaySymbol = inst.displaySymbol,
-                                exchange = "NSE",
-                                token = token,
-                                ltp = ltp,
-                                prevClose = close,
-                                changePercent = chg,
-                                volume = vol,
-                                timestamp = System.currentTimeMillis(),
-                                bid = bid,
-                                ask = ask,
-                                spreadBps = spreadBps,
-                                source = "ANGEL SMARTAPI",
-                                isSyntheticSpread = !hasRealDepth
-                            )
-                        )
-                    }
-                }
+                parsedTicks.forEach { emitTickSafely(it) }
                 if (angelWebSocket == null) {
                     _feedStatus.value = "ANGEL SMARTAPI REST"
                 }
@@ -321,12 +293,13 @@ class MarketFeedClient(
         }
     }
 
-    private suspend fun fetchAngelOneHistoricalCandles(session: AngelOneSession) {
+    private suspend fun fetchAngelOneHistoricalCandles(session: AngelOneSession, allowRetry: Boolean = true) {
         val ist = TimeZone.getTimeZone("Asia/Kolkata")
         val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).apply { timeZone = ist }
         val now = Date()
         val from = Date(now.time - 5L * 24L * 3600L * 1000L)
 
+        var activeSession = session
         for (inst in NseWatchlist.instruments) {
             rateLimiter.acquireToken(ApiRateBucket.CANDLE)
             try {
@@ -340,7 +313,7 @@ class MarketFeedClient(
 
                 val req = Request.Builder()
                     .url("https://apiconnect.angelone.in/rest/secure/angelbroking/historical/v1/getCandleData")
-                    .header("Authorization", "Bearer ${session.jwtToken}")
+                    .header("Authorization", "Bearer ${activeSession.jwtToken}")
                     .header("Content-Type", "application/json")
                     .header("Accept", "application/json")
                     .header("X-UserType", "USER")
@@ -348,39 +321,28 @@ class MarketFeedClient(
                     .header("X-ClientLocalIP", networkIdentity.localIp)
                     .header("X-ClientPublicIP", networkIdentity.publicIp)
                     .header("X-MACAddress", networkIdentity.macAddress)
-                    .header("X-PrivateKey", session.apiKey)
+                    .header("X-PrivateKey", activeSession.apiKey)
                     .post(payload.toRequestBody("application/json".toMediaType()))
                     .build()
 
                 client.newCall(req).execute().use { resp ->
+                    if (resp.code == 401 && allowRetry) {
+                        val refreshed = onTokenRefreshNeeded?.invoke()
+                        if (refreshed != null) {
+                            activeSession = refreshed
+                            angelSession = refreshed
+                        }
+                        return@use
+                    }
                     if (resp.code == 429) {
                         rateLimiter.reportRateLimitHit(ApiRateBucket.CANDLE)
                         return@use
                     }
                     if (!resp.isSuccessful) return@use
-                    val json = JSONObject(resp.body?.string().orEmpty().ifBlank { "{}" })
-                    if (!json.optBoolean("status", false)) return@use
-                    val data = json.optJSONArray("data") ?: return@use
-                    val candles = mutableListOf<HistoricalCandle>()
-                    val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
-                    for (i in 0 until data.length()) {
-                        val row = data.getJSONArray(i)
-                        val tsStr = row.optString(0)
-                        val ts = runCatching { isoFmt.parse(tsStr)?.time }.getOrNull() ?: (System.currentTimeMillis() - (data.length() - i) * 900_000L)
-                        candles.add(
-                            HistoricalCandle(
-                                timestamp = ts,
-                                open = row.getDouble(1),
-                                high = row.getDouble(2),
-                                low = row.getDouble(3),
-                                close = row.getDouble(4),
-                                volume = row.optDouble(5, 0.0)
-                            )
-                        )
-                    }
+                    val candles = parseAngelOneCandlesResponse(resp.body?.string().orEmpty())
                     if (candles.isNotEmpty()) {
                         val updated = _historicalCandles.value.toMutableMap()
-                        updated[inst.displaySymbol] = candles.takeLast(80)
+                        updated[inst.displaySymbol] = candles
                         _historicalCandles.value = updated
                     }
                 }
@@ -414,7 +376,7 @@ class MarketFeedClient(
                     put("correlationID", "agenttrade_nse_1")
                     put("action", 1)
                     put("params", JSONObject().apply {
-                        put("mode", 2) // Quote mode
+                        put("mode", 3) // Snap Quote (379 bytes: includes 5-level best bid/ask depth)
                         put("tokenList", JSONArray().put(
                             JSONObject().apply {
                                 put("exchangeType", 1) // NSE CM
@@ -435,7 +397,8 @@ class MarketFeedClient(
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                parseSmartStreamBinary(bytes.toByteArray())
+                val tick = parseSmartStreamBinaryPacket(bytes.toByteArray()) ?: return
+                emitTickSafely(tick)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
@@ -452,45 +415,58 @@ class MarketFeedClient(
         })
     }
 
-    private fun parseSmartStreamBinary(packet: ByteArray) {
-        if (packet.size < 51) return
-        try {
+    internal fun parseSmartStreamBinaryPacket(packet: ByteArray): LiveTick? {
+        if (packet.size < 51) return null
+        return try {
             val tokenBytes = packet.copyOfRange(2, 27)
             val nullIdx = tokenBytes.indexOf(0.toByte())
             val token = String(tokenBytes, 0, if (nullIdx >= 0) nullIdx else tokenBytes.size).trim()
-            val inst = NseWatchlist.byToken(token) ?: return
+            val inst = NseWatchlist.byToken(token) ?: return null
 
             val buf = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN)
             val exchTs = buf.getLong(35)
-            val ltpPaise = buf.getLong(43)
-            val ltp = ltpPaise / 100.0
-            if (ltp <= 0.0) return
+            val ltp = buf.getLong(43) / 100.0
+            if (ltp <= 0.0) return null
 
             val vol = if (packet.size >= 75) buf.getLong(67).toDouble() else 0.0
             val close = if (packet.size >= 123) buf.getLong(115) / 100.0 else ltp
             val chg = if (close > 0) ((ltp - close) / close) * 100.0 else 0.0
 
-            _feedLatencyMs.value = maxOf(1L, System.currentTimeMillis() - exchTs).coerceAtMost(5000L)
-            emitTickSafely(
-                LiveTick(
-                    symbol = inst.tradingSymbol,
-                    displaySymbol = inst.displaySymbol,
-                    exchange = "NSE",
-                    token = token,
-                    ltp = ltp,
-                    prevClose = close,
-                    changePercent = chg,
-                    volume = vol,
-                    timestamp = System.currentTimeMillis(),
-                    bid = ltp,
-                    ask = ltp,
-                    spreadBps = 0.0,
-                    source = "ANGEL SMARTSTREAM",
-                    isSyntheticSpread = false
-                )
+            // Snap Quote Mode 3 (379 bytes): best_5_buy starts at 147, best_5_sell starts at 247
+            // Each 20B record: flag(2B) + qty(8B) + pricePaise(8B @ +10) + orders(2B)
+            var rawBid = 0.0
+            var rawAsk = 0.0
+            if (packet.size >= 267) {
+                rawBid = buf.getLong(147 + 10) / 100.0
+                rawAsk = buf.getLong(247 + 10) / 100.0
+            }
+            val hasRealDepth = rawBid > 0.0 && rawAsk > 0.0 && rawAsk >= rawBid
+            val bid = if (hasRealDepth) rawBid else ltp
+            val ask = if (hasRealDepth) rawAsk else ltp
+            val spreadBps = if (hasRealDepth && ltp > 0.0) ((ask - bid) / ltp) * 10_000.0 else 0.0
+
+            if (exchTs > 1_000_000_000_000L) {
+                _feedLatencyMs.value = (System.currentTimeMillis() - exchTs).coerceIn(1L, 5000L)
+            }
+            LiveTick(
+                symbol = inst.tradingSymbol,
+                displaySymbol = inst.displaySymbol,
+                exchange = "NSE",
+                token = token,
+                ltp = ltp,
+                prevClose = close,
+                changePercent = chg,
+                volume = vol,
+                timestamp = System.currentTimeMillis(),
+                bid = bid,
+                ask = ask,
+                spreadBps = spreadBps,
+                source = "ANGEL SMARTSTREAM",
+                isSyntheticSpread = !hasRealDepth
             )
         } catch (e: Exception) {
             Log.w(TAG, "Binary packet parse skip: ${e.message}")
+            null
         }
     }
 
@@ -503,5 +479,78 @@ class MarketFeedClient(
             bufferDepth = _tickStream.subscriptionCount.value,
             dropCount = bufferDrops.get()
         )
+    }
+
+    companion object {
+        fun parseAngelOneQuoteResponse(rawBody: String, nowMs: Long = System.currentTimeMillis()): List<LiveTick> {
+            val json = JSONObject(rawBody.ifBlank { "{}" })
+            if (!json.optBoolean("status", false)) return emptyList()
+            val fetched = json.optJSONObject("data")?.optJSONArray("fetched") ?: return emptyList()
+            val out = mutableListOf<LiveTick>()
+            for (i in 0 until fetched.length()) {
+                val item = fetched.getJSONObject(i)
+                val token = item.optString("symbolToken")
+                val inst = NseWatchlist.byToken(token) ?: continue
+                val ltp = item.optDouble("ltp", 0.0)
+                if (ltp <= 0.0) continue
+                val close = item.optDouble("close", ltp)
+                val vol = item.optDouble("tradeVolume", 0.0)
+                val depth = item.optJSONObject("depth")
+                val rawBid = depth?.optJSONArray("buy")?.optJSONObject(0)?.optDouble("price", 0.0) ?: 0.0
+                val rawAsk = depth?.optJSONArray("sell")?.optJSONObject(0)?.optDouble("price", 0.0) ?: 0.0
+                val hasRealDepth = rawBid > 0.0 && rawAsk > 0.0 && rawAsk >= rawBid
+                val bid = if (hasRealDepth) rawBid else ltp
+                val ask = if (hasRealDepth) rawAsk else ltp
+                val spreadBps = if (hasRealDepth) ((ask - bid) / ltp) * 10_000.0 else 0.0
+                val chg = if (close > 0) ((ltp - close) / close) * 100.0 else 0.0
+                out.add(
+                    LiveTick(
+                        symbol = inst.tradingSymbol,
+                        displaySymbol = inst.displaySymbol,
+                        exchange = "NSE",
+                        token = token,
+                        ltp = ltp,
+                        prevClose = close,
+                        changePercent = chg,
+                        volume = vol,
+                        timestamp = nowMs,
+                        bid = bid,
+                        ask = ask,
+                        spreadBps = spreadBps,
+                        source = "ANGEL SMARTAPI",
+                        isSyntheticSpread = !hasRealDepth
+                    )
+                )
+            }
+            return out
+        }
+
+        fun parseAngelOneCandlesResponse(rawBody: String, nowMs: Long = System.currentTimeMillis()): List<HistoricalCandle> {
+            val json = JSONObject(rawBody.ifBlank { "{}" })
+            if (!json.optBoolean("status", false)) return emptyList()
+            val data = json.optJSONArray("data") ?: return emptyList()
+            val candles = mutableListOf<HistoricalCandle>()
+            val isoFmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssZ", Locale.US)
+            val tzRegex = Regex("([+-]\\d{2}):(\\d{2})$")
+            for (i in 0 until data.length()) {
+                val row = data.getJSONArray(i)
+                val normalizedTs = row.optString(0).replace(tzRegex, "$1$2")
+                val ts = runCatching { isoFmt.parse(normalizedTs)?.time }.getOrNull()
+                    ?: (nowMs - (data.length() - i) * 900_000L)
+                val close = row.optDouble(4, 0.0)
+                if (close <= 0.0) continue
+                candles.add(
+                    HistoricalCandle(
+                        timestamp = ts,
+                        open = row.optDouble(1, close),
+                        high = row.optDouble(2, close),
+                        low = row.optDouble(3, close),
+                        close = close,
+                        volume = row.optDouble(5, 0.0)
+                    )
+                )
+            }
+            return candles.takeLast(80)
+        }
     }
 }
