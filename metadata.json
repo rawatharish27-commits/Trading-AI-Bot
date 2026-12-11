@@ -1,0 +1,6 @@
+{
+  "name": "AgentTrade",
+  "description": "96-Agent AI Trading System Dashboard with Live Simulation & Gemini AI",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
